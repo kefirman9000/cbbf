@@ -548,7 +548,8 @@ DEFAULT_SETTINGS = {
     "luck_check": True,          # a bot's score counts for less when it rests on only a few trades        # the account trades bigger when several different strategies agree, smaller when split
     "adapt_exits": True,         # bots can evolve stops and targets that widen in wild markets and tighten in calm ones
     "mut_memory": True,          # the farm remembers which kinds of change make winners and does more of those
-    "auto_exams": True,          # every 20 min: bots that need exams are tested on unseen history (no learning)
+    "auto_exams": True,          # every 10 min (20 with Free roam on): bots that need exams are tested on a fresh unseen stretch
+    "exam_bots": 6,              # ...how many bots each exam round tests
     "keep_variety": True,        # when one strategy fills half the farm, half the eggs try others; last 2 of a family go last
     "keep_veterans": True,       # bots with a winning lifetime record survive a bad patch (benched, not retired)
     "proven_only": True,         # only bots with a real track record decide the account's trades
@@ -586,6 +587,8 @@ DEFAULT_SETTINGS = {
     "risk_adjusted": True,       # rank winners by gain per unit of downside swing, not raw gain
     "long_holds": True,          # include slow, longer-holding bots from the start
     "min_hold_min": 0.0,         # account: minutes to hold before a strategy signal may sell (stops still sell)
+    "bot_min_hold": 60.0,        # bots: minutes they keep a coin before signals, trailing stops or time limits may sell it
+    "self_tune": True,           # a bot widens a trailing stop or stop, or holds longer, when its own trades say so
     "fee_aware": True,           # don't sell for a profit smaller than the round-trip fees (losses and stops still sell)
     "max_trades_hour": 30,       # brake: most signal trades the account may make in an hour (0 = no limit)
     "trail_stop": 0.0,           # % trailing stop: sell if a coin falls this far from its high since buying (0 = off)
@@ -843,7 +846,17 @@ def tournament_opts(settings):
                 standin_n=int(settings.get("standin_n", 3) or 0), standin_size=float(settings.get("standin_size", 0.5) or 0.5),
                 time_habits=bool(settings.get("time_habits", True)), scale_out=bool(settings.get("scale_out", True)),
                 agree_sizing=bool(settings.get("agree_sizing", True)),
-                luck_check=bool(settings.get("luck_check", True)))
+                luck_check=bool(settings.get("luck_check", True)),
+                min_hold=_clampnum(settings.get("bot_min_hold", MIN_HOLD_DEFAULT), MIN_HOLD_DEFAULT, 0, 1440),
+                bar_s=_clampnum(settings.get("bar_minutes", 1), 1, 1 / 60, 1440) * 60,
+                self_tune=bool(settings.get("self_tune", True)))
+
+
+def _clampnum(x, d, lo, hi):
+    try:
+        return min(hi, max(lo, float(x)))
+    except (TypeError, ValueError):
+        return float(d)
 
 
 RISK_BOUNDS = {"sl": (0.5, 30.0), "tp": (0.5, 100.0)}  # a bot's own stop-loss / take-profit, % (0 = none)
@@ -1222,6 +1235,32 @@ def _study_states(v, L, key, closes, c, n, xc):
     return out
 
 
+MIN_HOLD_DEFAULT = 60.0  # minutes a bot keeps a coin before its signals, trailing stop or time limit may sell it
+
+
+def _bar_seconds(v, c, extra):
+    """Seconds per candle: from the bar times that travel with the data when there are any, else the farm's own."""
+    t = ((extra or {}).get(c) or {}).get("t")
+    try:
+        if t is not None and len(t) >= 2:
+            d = float(t[-1]) - float(t[-2])
+            if 0 < d <= 7 * 86400:
+                return d
+    except (TypeError, ValueError, IndexError):
+        pass
+    return float(getattr(v, "bar_s", 60.0) or 60.0)
+
+
+def too_young(v, c, n, extra=None):
+    """True while a bot's coin is younger than the minimum hold (Settings > Basics: "Bots' minimum hold", minutes;
+    0 = off). In the 12/13 report, sales within 30 candles of buying won 3 of 274 (median -0.8%, the round-trip fees)
+    while those held 150+ candles came out about even: quick round trips only pay the fees. Kamikazes are exempt."""
+    m = float(getattr(v, "hold_min", MIN_HOLD_DEFAULT) or 0)
+    if m <= 0 or c not in v.since or (v.traits or {}).get("kami"):
+        return False
+    return (n - v.since[c]) * _bar_seconds(v, c, extra) < m * 60
+
+
 def bot_step(v, closes, n, coins, extra=None):
     """One decision of one bot on every coin: its own exits first (stop-loss, take-profit, trailing stop,
     max hold), then its strategy signal filtered by its traits. Returns the trades made [(coin, trade)]."""
@@ -1251,9 +1290,10 @@ def bot_step(v, closes, n, coins, extra=None):
                 why = "stop"
             elif v.risk["tp"] and r >= v.risk["tp"] * k_:
                 why = "target"
-            elif tr.get("trail") and last[c] <= v.hi[c] * (1 - tr["trail"] * k_ / 100):
-                why = "trail"
-            elif tr.get("maxhold") and n - v.since.get(c, n) >= tr["maxhold"] * v.tf:
+            elif tr.get("trail") and last[c] <= v.hi[c] * (1 - tr["trail"] * k_ / 100) and \
+                    (not too_young(v, c, n, extra) or r <= -2 * tr["trail"] * k_):
+                why = "trail"  # (within the minimum hold only a deep fall, twice the trail, sells)
+            elif tr.get("maxhold") and n - v.since.get(c, n) >= tr["maxhold"] * v.tf and not too_young(v, c, n, extra):
                 why = "time"
             scaled = v.__dict__.setdefault("scaled", {})
             if not why and tr.get("scale") and not scaled.get(c) and r >= tr["scale"] * k_:
@@ -1305,7 +1345,8 @@ def bot_step(v, closes, n, coins, extra=None):
                         if votes - against >= L.get("need", 1):
                             if s != "sell":
                                 s = "buy"
-                                reason = (f"{votes} of its {1 + len(L.get('plus', []))} buy studies agreed"
+                                voters = 1 + len(L.get("plus", [])) + (1 if L.get("lead") else 0) + len(ctx_v)
+                                reason = (f"{votes} of its {voters} buy votes agreed"  # (studies + BTC lead + market watchers)
                                           + (f", {against} said no" if against else "") + f" (needs {L.get('need', 1)})")
                                 if v.conf_size:  # confidence: a clear vote buys bigger, a close one smaller
                                     margin = votes - against - L.get("need", 1)
@@ -1352,6 +1393,8 @@ def bot_step(v, closes, n, coins, extra=None):
                 s = None  # this bot only leaves through its own exits
             elif s == "sell" and tr.get("minhold") and n - v.since.get(c, n) < tr["minhold"] * v.tf:
                 s = None  # this bot holds for a while before its strategy may sell (its stops still work)
+            elif s == "sell" and sim.pos.get(c, 0) > 0 and too_young(v, c, n, extra):
+                s = None  # the minimum hold: its signals wait (its safety stop and profit target still sell)
             elif s == "sell" and v.fee_guard and sim.pos.get(c, 0) > 0:
                 gain = last[c] / (sim.cost[c] / sim.pos[c]) - 1
                 if 0 <= gain < v.fee_guard:
@@ -1462,6 +1505,8 @@ class Variant:
         self.royal = False       # descends from a bot you saved (Library / Hall of Fame / team): hatches from a royal egg
         self.classic = ""        # name of the famous strategy it is (silver egg), or "" 
         self.live_n = 0          # decisions made on prices that came in after the bot was created
+        self.live_gate = False   # joined a running farm with a replayed history (see Tournament.young)
+        self.habits = {}         # its own trades by how they were sold / held: {kind: [trades, summed %]} (self_tune)
         self.live_eq0 = None     # its equity when it started trading live (after any replay)
         self.log = deque(maxlen=300)  # (decision number, coin, side, price) of this bot's own trades, for charts
         self.best_tr = self.worst_tr = None  # its best and worst finished trade, % of what it paid
@@ -1624,8 +1669,22 @@ class Tournament(FarmMixin):
             st[0 if t["pl"] <= 0 else 1] += 1
         if len(v.vetoes) >= MAX_VETOES:
             return
+        al = v.own_review.get("_all") or [0, 0]
+
+        def sharper(k, st):
+            """The rule must pick out its losers: the buys it would have blocked lost clearly more often than its other
+            buys. When nearly every trade loses (12/13 report: 597 of 690), any rule "would have blocked 3 losers",
+            and bots born on a Sunday learned 'never buy on weekends' from Sunday's losses alone."""
+            if not al[0] + al[1]:
+                return True  # (no record of its other trades yet: a farm saved before 1.32)
+            ol, ow = max(0, al[0] - st[0]), max(0, al[1] - st[1])
+            if ol + ow < 3:
+                return False  # nothing to compare with: every trade so far had this flag
+            return st[0] / (st[0] + st[1]) - ol / (ol + ow) >= 0.25
+
         best = max(((st[0] - 2 * st[1], k) for k, st in v.own_review.items()
-                    if k not in v.vetoes and st[0] >= 3 and st[0] > 2 * st[1] and self.rule_allowed(k)), default=None)
+                    if k in VETOES and k not in v.vetoes and st[0] >= 3 and st[0] > 2 * st[1] and self.rule_allowed(k)
+                    and sharper(k, st)), default=None)
         if not best:
             return
         k = best[1]
@@ -1867,6 +1926,8 @@ class Tournament(FarmMixin):
             v.born_px = dict(last)
         prev_eq = v.eq[-1] if v.eq else None
         x = extra if extra is not None else self.xfull
+        v.hold_min = float(self.o.get("min_hold", MIN_HOLD_DEFAULT))
+        v.bar_s = float(self.o.get("bar_s", 60.0) or 60.0)
         for c, t in bot_step(v, closes, n, self.coins, x):
             v.log.append((n, c, t["side"], last[c]))
             v.ntrades += 1
@@ -1880,6 +1941,10 @@ class Tournament(FarmMixin):
                     pc_ = t["pl"] / paid_ * 100
                     v.best_tr = pc_ if v.best_tr is None else max(v.best_tr, pc_)
                     v.worst_tr = pc_ if v.worst_tr is None else min(v.worst_tr, pc_)
+                    if not self.replaying:
+                        self.note_habit(v, t, pc_)
+                if not self.replaying and self.o.get("learn_losses", True):
+                    _tally_all(v, t)
                 if t.get("flags") and not self.replaying:
                     for k in t["flags"]:
                         self.review.setdefault(k, [0, 0])[0 if t["pl"] <= 0 else 1] += 1
@@ -2234,6 +2299,11 @@ class Tournament(FarmMixin):
     def evolve(self, closes):
         if self.drop_twins():
             self._rate()
+        for v in list(self.vars):  # bots tune their own exits from their own trades
+            try:
+                self.self_tune(v)
+            except Exception:
+                note_error("self_tune")
         for v in self.vars:  # strikes: checks spent benched (slowed counts half, standby none)
             st = self.info[id(v)]["status"]
             if st == "active":
@@ -2267,6 +2337,104 @@ class Tournament(FarmMixin):
             self.seasons_tick(closes)
         self._rate()
 
+    def young(self, v):
+        """Too new to judge, so never dropped to make room: within its first window of decisions, counting only
+        decisions on prices that came in after it joined. A new egg replays the farm's recent prices to get a record, so
+        it was a full window "old" the moment it hatched; if the replay didn't score it (too few trades), the next egg
+        dropped it. In the 12/13 report 39 of the last 43 bots dropped to make room had been hatched moments before.
+        (From OBF 1.50.0/1.50.1.)"""
+        if self.score(v) is not None:
+            return False
+        w = self.window_for(v.tf)
+        if v.age < w:
+            return True
+        if not getattr(v, "live_gate", False) or int(getattr(v, "live_n", 0) or 0) >= w:
+            return False
+        return id(v) in self._gated_young()
+
+    def _gated_young(self):
+        """The joiners still waiting for their live window that count as young: only the newest, up to 40% of the
+        farm's size, so a farm can't fill up with bots that can never be dropped."""
+        key = (self.n, len(self.vars), self.serial, self.cap)
+        if getattr(self, "_gy_key", None) == key:
+            return self._gy
+        g = [v for v in self.vars if getattr(v, "live_gate", False) and v.age >= self.window_for(v.tf)
+             and int(getattr(v, "live_n", 0) or 0) < self.window_for(v.tf) and self.score(v) is None]
+        g.sort(key=lambda v: -int(getattr(v, "uid", 0) or 0))  # newest first
+        self._gy_key, self._gy = key, {id(v) for v in g[:max(1, int(0.4 * self.cap))]}
+        return self._gy
+
+    # ---- bots tuning their own exits from their own trades (from OBF 1.43/1.48) ----
+    def self_tune(self, v):
+        """A bot adjusts its own exits from how its own trades went:
+        - its trailing stop keeps selling it at a loss while its other exits do better: it widens the trail by half
+          (dropping it past the most a trail may be),
+        - its safety stop keeps firing within 3 decisions of buying (6+ times, at a loss): it widens the stop by half,
+        - its quick trades (held under 30 candles) lose while its longer ones do better: it holds at least that long
+          before its signals may sell.
+        In the 12/13 report trailing-stop sales had a median of -3.2% and quick trades won 3 of 274. Each change is
+        written in the farm's news, and the bot's habit record starts over, so it judges the new setting on fresh
+        trades. -> text of what changed, or None."""
+        if not self.o.get("self_tune", True) or (v.traits or {}).get("kami"):
+            return None
+        hb = getattr(v, "habits", None) or {}
+        avg = lambda k: hb[k][1] / hb[k][0] if hb.get(k) and hb[k][0] else 0.0
+        n = lambda k: hb.get(k, [0])[0]
+        tr = dict(v.traits)
+        did = None
+        tw = float(tr.get("trail", 0) or 0)
+        if tw > 0 and n("trail") >= SELF_TUNE_MIN and n("other") >= SELF_TUNE_MIN and avg("other") - avg("trail") >= SELF_TUNE_GAP:
+            ev = f"its {n('trail'):.0f} trailing-stop sales averaged {avg('trail'):+.2f}%, its other sales {avg('other'):+.2f}%"
+            if tw * 1.5 > TRAITS["trail"]["hi"]:
+                tr.pop("trail")
+                did = f"dropped its trailing stop ({ev})"
+            else:
+                tr["trail"] = round(tw * 1.5, 2)
+                did = f"widened its trailing stop to {tr['trail']:g}% ({ev})"
+            hb.pop("trail", None)
+            hb.pop("other", None)
+        elif v.risk.get("sl") and n("whip") >= SELF_TUNE_MIN and avg("whip") < 0 and v.risk["sl"] < RISK_BOUNDS["sl"][1]:
+            new_ = round(min(RISK_BOUNDS["sl"][1], v.risk["sl"] * 1.5), 2)
+            did = (f"widened its safety stop to {new_:g}% (it was stopped out {n('whip'):.0f} times within 3 decisions of "
+                   f"buying, averaging {avg('whip'):+.2f}%)")
+            v.risk = clean_risk(dict(v.risk, sl=new_))
+            hb.pop("whip", None)
+        elif not tr.get("minhold") and not tr.get("exit") and n("quick") >= SELF_TUNE_MIN and n("long") >= SELF_TUNE_MIN \
+                and avg("long") - avg("quick") >= SELF_TUNE_GAP:
+            tr["minhold"] = max(2, -(-SELF_TUNE_QUICK // max(1, v.tf)))
+            did = (f"now holds at least {tr['minhold']} decisions (its {n('quick'):.0f} trades held under "
+                   f"{SELF_TUNE_QUICK} candles averaged {avg('quick'):+.2f}%, longer ones {avg('long'):+.2f}%)")
+            hb.pop("quick", None)
+            hb.pop("long", None)
+        if not did:
+            return None
+        v.traits = clean_traits(tr)
+        v.__dict__.pop("_key", None)  # its genes changed: its identity (cached at birth) must be worked out again
+        v.habits = hb
+        v.mut_kinds = list(getattr(v, "mut_kinds", None) or []) + ["self-tuned"]
+        self.events.append(f"{v.label} {did}")
+        return did
+
+    def note_habit(self, v, t, pc):
+        """Files one of the bot's own finished trades for self_tune: how it was sold and how long it was held.
+        Older trades fade (halved after 30)."""
+        hb = v.__dict__.setdefault("habits", {})
+        if not isinstance(hb, dict):
+            hb = v.habits = {}
+        kind = exit_kind(t.get("why"))
+        keys = ["trail" if kind == "trail" else "other"]
+        h = t.get("held")
+        if h is not None:
+            keys.append("quick" if h < SELF_TUNE_QUICK else "long")
+            if kind == "stop" and h <= 3 * max(1, v.tf):
+                keys.append("whip")  # stopped out right after buying: the stop sits inside the coin's normal wobble
+        for k in keys:
+            s_ = hb.setdefault(k, [0.0, 0.0])
+            if s_[0] >= 30:
+                s_[:] = [x / 2 for x in s_]
+            s_[0] += 1
+            s_[1] += max(-100.0, min(100.0, pc))
+
     def migrate(self, closes):
         """Islands: each island's best bot sends a copy of itself to the next island."""
         k_isl = int(self.o.get("islands", 1) or 1)
@@ -2284,6 +2452,7 @@ class Tournament(FarmMixin):
             self._register(child, [best], "migrant")
             child.island = (i + 1) % k_isl
             self.replay(child, closes)
+            child.live_gate = True  # (joined with a replayed history: judged only after a window of live decisions)
             self.vars.append(child)
             moved += 1
         if moved:
@@ -2399,6 +2568,7 @@ class Tournament(FarmMixin):
             self._register(child, [parent], "tweaked")
             note = f"Spawned {child.label} (tweaked from {parent.label})"
         self.replay(child, closes)
+        child.live_gate = True  # (joined with a replayed history: judged only after a window of live decisions)
         self.vars.append(child)
         self.events.append(note)
 
@@ -2426,6 +2596,7 @@ class Tournament(FarmMixin):
         v.size_mult = min(max(float(size), 0.25), 3.0)
         if closes:
             self.replay(v, closes)
+            v.live_gate = True  # (joined with a replayed history: judged only after a window of live decisions)
         self.vars.append(v)
         self.events.append(f"{note} {v.label}")
         self._rate()
@@ -2458,6 +2629,7 @@ class Tournament(FarmMixin):
         self._register(child, [pa, pb], "bred from your bots")
         if closes:
             self.replay(child, closes)
+            child.live_gate = True  # (joined with a replayed history: judged only after a window of live decisions)
         self.vars.append(child)
         if len(self.vars) > self.cap:
             self.cap = len(self.vars)
@@ -2495,10 +2667,10 @@ class Tournament(FarmMixin):
     # ---- saving and restoring the whole farm, so it carries on where it left off ----
     _VFIELDS = ("name", "params", "tf", "risk", "traits", "size_mult", "uid", "parents", "gen", "origin", "royal",
                 "classic", "inducted", "strikes", "born_px", "age", "ntrades", "wins", "losses", "win_steps", "streak",
-                "peak", "maxdd", "mood_gain", "mood_n", "live_n", "live_eq0", "hi", "since", "entries", "sold_at",
+                "peak", "maxdd", "mood_gain", "mood_n", "live_n", "live_gate", "live_eq0", "hi", "since", "entries", "sold_at",
                 "fee_guard", "rt_cost", "vetoes", "veto_stats", "lost_at", "power", "live_high", "layers", "layer_stats",
                 "conf_last", "coin_pl", "twin", "island", "entry_flags", "swing_ref", "mut_kinds", "credited",
-                "backtests", "own_review", "exams")
+                "backtests", "own_review", "exams", "habits")
 
     def to_state(self):
         """Everything needed to bring this farm back exactly as it is (plain data, JSON-ready)."""
@@ -2548,7 +2720,9 @@ class Tournament(FarmMixin):
                 v.conf_last = dict(v.conf_last or {})
                 v.coin_pl = {c: list(x) for c, x in (v.coin_pl or {}).items()}
                 v.entry_flags = {c: list(x) for c, x in (v.entry_flags or {}).items()}
-                v.own_review = {k: list(x) for k, x in (v.own_review or {}).items() if k in VETOES}
+                v.own_review = {k: list(x) for k, x in (v.own_review or {}).items() if k in VETOES or k == "_all"}
+                v.habits = {k: list(x) for k, x in (v.habits or {}).items() if isinstance(x, (list, tuple)) and len(x) == 2} \
+                    if isinstance(v.habits, dict) else {}
                 v.swing_ref = dict(v.swing_ref or {})
                 v.mut_kinds = list(v.mut_kinds or [])
                 v.island = int(v.island or 0) % max(1, int(self.o.get("islands", 1) or 1))
@@ -2630,6 +2804,33 @@ def bot_sigfn(name, params, tf, coins):
     return sig
 
 
+SELF_TUNE_MIN = 6       # a bot's own trades each side of a comparison before it changes its own exits
+SELF_TUNE_GAP = 0.5     # ...and how much better (points of average gain per trade) the other way must be
+SELF_TUNE_QUICK = 30    # candles: trades held shorter than this are its "quick" ones
+
+
+def exit_kind(why):
+    """How a trade was sold, from its reason: 'target', 'stop', 'trail', 'time' or 'signal'."""
+    w = str(why or "").lower()
+    if "profit target" in w:
+        return "target"
+    if "safety stop" in w:
+        return "stop"
+    if "trailing" in w:
+        return "trail"
+    if "held as long" in w:
+        return "time"
+    return "signal"
+
+
+def _tally_all(v, t):
+    """Every finished trade of a bot, flagged by a never-rule or not, for learn_from_losses' comparison."""
+    if t.get("side") != "sell" or t.get("pl") is None:
+        return
+    st = v.own_review.setdefault("_all", [0, 0])
+    st[0 if t["pl"] <= 0 else 1] += 1
+
+
 def replay_bot(v, closes, extra, start, start_cash, fee, pct, slip=0.0):
     """A frozen copy of bot v trading on its own from bar `start` to the end, exactly as it would in the
     tournament (strategy, pace, own stops and traits). Returns (equity curve, trade count)."""
@@ -2655,6 +2856,8 @@ def _bt_bot(g, coins, start_cash, fee, pct, slip, picky=True):
     b.rt_cost = 2 * (fee + slip)
     b.fee_guard = b.rt_cost
     b.picky = picky
+    b.hold_min = gg("hold_min", MIN_HOLD_DEFAULT)  # (the farm's minimum hold travels with its bots)
+    b.bar_s = gg("bar_s", 60.0)
     return b
 
 

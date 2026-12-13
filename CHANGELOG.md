@@ -6,6 +6,40 @@
 
 
 
+## 1.32.0
+From the 12/13 report (690 bot trades, 93 won, median -0.71%: before fees about +0.1%, so the fees decided almost
+every trade; 0 of 119 bots had a single exam, so none could ever be proven):
+- **Fix: background exams never happened.** The exam pass took Free roam's reused stretches too and quietly skipped
+  them, and any error ended the round without a word. It now always fetches a fresh stretch of history (then leaves
+  it for Free roam to study), runs every 10 minutes (20 with Free roam on, which it no longer waits for), tests 6 bots
+  a round (Settings > Wildcard, 1 to 12), starts with the bots closest to a verdict, and says in the log (at most once
+  an hour) when a round couldn't run and why. (From OBF 1.42.)
+- **Fix: new eggs were dropped moments after they hatched.** A new bot replays the farm's recent prices to get a
+  record, which made it look a full window old; if the replay gave it too few trades to score, the next egg dropped
+  it as "stuck". 39 of the last 43 bots dropped to make room in the report had just hatched. Bots that joined with a
+  replayed history now wait for a window of live decisions before they can be dropped (only the newest, up to 40% of
+  the farm, so it can't fill with bots that can never go). A bot whose replay scored it is still judged on it.
+  (From OBF 1.50.0/1.50.1.)
+- **Bots' minimum hold.** Bots keep a coin at least 60 minutes before their signals, exit studies, trailing stop or
+  time limit may sell it; the safety stop and profit target still sell, and so does a fall of twice the trail. In the
+  report, sales within 30 candles of buying won 3 of 274 (median -0.8%, the round-trip fees), while those held 150+
+  candles came out about even. Settings > Basics: "Bots' minimum hold" (minutes, 0 = off). Backtests and exams use
+  the same hold. (From OBF 1.48.)
+- **Bots tune their own exits.** A bot whose trailing stop keeps selling it at a loss while its other sales do better
+  widens the trail by half (or drops it past 12%); one stopped out within 3 decisions of buying 6+ times widens its
+  stop by half; one whose quick trades lose while its longer ones do better starts holding longer. Each change shows
+  in the farm's news. (Trailing-stop sales in the report: median -3.2%.) Settings > Wildcard: "Tune its own exits".
+  (From OBF 1.43.)
+- **Never-rules learned from losses must pick out losers.** A bot took on a rule once it would have blocked 3 of its
+  losing buys, but when nearly every trade loses any rule does that: bots learned "never buy on weekends" from a
+  Sunday's losses alone. Now the buys the rule would have blocked must have lost clearly more often (25+ points) than
+  the bot's other buys, and there must be other buys to compare with.
+- **Fix: "2 of its 1 buy studies agreed".** The count of votes included the market-watching (SOL up/down) and BTC-lead
+  votes, but the total didn't. It now reads "2 of its 3 buy votes agreed". (Display only: the vote itself is
+  unchanged.)
+- A slow or unreachable Coinbase while reading trading volumes no longer writes a full error to errors.log each time;
+  the last volumes are kept until the next round.
+
 ## 1.31.1
 - Fixed an error when pressing Bring / Save in the Training camp with no farm running or no bots passed: it now shows the note instead.
 - The farm doctor now warns when Essentials only is on (it blocks Free roam, so no bots get proven).

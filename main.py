@@ -133,6 +133,9 @@ SETTING_GROUPS = [
                        "Example: 4 = a coin that rose to $120 is sold at $115.20 (0 = off)", float),
         ("min_hold_min", "Minimum hold: keep a coin at least this many minutes before a strategy may sell it. "
                          "Safety stops still sell at any time (0 = off)", float),
+        ("bot_min_hold", "Bots' minimum hold: each bot keeps a coin at least this many minutes before its signals, "
+                         "trailing stop or time limit may sell it (its safety stop and profit target still sell; a fall of "
+                         "twice its trail does too). Quick round trips mostly just pay the fees (0 = off)", float),
         ("daily_loss", "Daily loss limit: stop trading for the rest of the day if the account falls this % since "
                        "midnight. Open coins are kept, not sold (0 = off). The TODAY tile shows how close you are", float),
         *LIMIT_SETTINGS,
@@ -143,8 +146,12 @@ SETTING_GROUPS = [
                           "at once. Stops one bad dragon draining the account. Example: 25 with $1,000 = $250 per bot (0 = no limit)", float),
     ]),
     ("Wildcard", "How the bot treats strategies that are winning, shaky or failing.", [
-        ("auto_exams", "Exams with Free roam off: every 20 minutes, up to 3 bots that still need exams are tested on history "
-                       "they never trained on (they learn nothing from it; it only records how they did)", bool),
+        ("auto_exams", "Background exams: every 10 minutes (20 with Free roam on), the bots that still need exams are tested "
+                       "on a fresh stretch of history they never trained on (they learn nothing from it; it only records how "
+                       "they did)", bool),
+        ("exam_bots", "...bots tested in each exam round (1 to 12)", int),
+        ("self_tune", "Tune its own exits: a bot whose trailing stop keeps selling it at a loss widens it (or drops it), "
+                      "one stopped out right after buying widens its stop, and one whose quick trades lose holds longer", bool),
         ("keep_variety", "Keep backup strategies: when one strategy fills over half the farm, half the new eggs try other "
                          "strategies, and the last two of any strategy are dropped last", bool),
         ("keep_veterans", "Keep proven veterans: a bot with 8+ finished trades that made money over its life and beat just "
@@ -1172,20 +1179,29 @@ class App(FarmAppMixin, NavMixin):
         self.q.put(("call", apply))
 
     def exam_pass(self):
-        """Every 20 minutes while the farm runs and Free roam is OFF: up to 3 bots that still need exams are tested on
-        a stretch of history none of them trained on, at their own candle size. It's only an exam: the bots learn
-        nothing from it (Free roam does the learning), it only records how they did on unseen prices. A stretch is
-        downloaded once and kept on disk; without a connection it simply waits for the next round."""
-        self.root.after(20 * 60 * 1000, self.exam_pass)
+        """Background exams, every 20 minutes (10 with Free roam off) while the farm runs: the bots that most need exams
+        are tested on a FRESH stretch of history none of them trained on, at their own candle size. Bots closest to a
+        verdict go first (they already have an exam or two), then the leaders. It's only an exam: the bots learn nothing
+        from it, it only records how they did on unseen prices. The stretch is then left for Free roam to study.
+        (Before 1.32 the pass took Free roam's reused stretches too and quietly skipped them: in the 12/13 report no bot
+        of 119 had a single exam, so none could ever be proven.)"""
+        roam = bool(self.cfg.get("roam_on"))
+        self.root.after((20 if roam else 10) * 60 * 1000, self.exam_pass)
         t = self.tourn
-        if (not self.settings.get("auto_exams", True) or self.cfg.get("roam_on") or self.cfg.get("essentials")
+        if (not self.settings.get("auto_exams", True) or self.cfg.get("essentials")
                 or getattr(self, "_exam_busy", False)
                 or not (self.running and self.wild and t and self.seeded)):
             return
         ranked = [v for v, _ in t.ranking()]
-        need = [v for v in list(dict.fromkeys(list(t.active) + ranked[:25]))
-                if not False and E.exam_verdict(v, t.serial)[0] == "untested"]
-        picks = need[:3]
+        need = [v for v in list(dict.fromkeys(list(t.active) + ranked[:40]))
+                if not (getattr(v, "traits", None) or {}).get("kami") and E.exam_verdict(v, t.serial)[0] == "untested"]
+        # closest to a verdict first: an exam or two already taken, then the farm's order
+        need.sort(key=lambda v: -min(E.EXAM_MIN, len([x for x in (getattr(v, "exams", None) or []) if x.get("n", 0) > 0])))
+        try:
+            k = int(self.settings.get("exam_bots", 6) or 6)
+        except (TypeError, ValueError):
+            k = 6
+        picks = need[:max(1, min(12, k))]
         if not picks:
             return
         self._exam_busy = True
@@ -1197,9 +1213,28 @@ class App(FarmAppMixin, NavMixin):
             import random as _r
             self._exam_thread = threading.get_ident()
             try:
-                closes, extra, info = self._roam_pick(_r.Random(), prefer=gran)
-                if info.get("revisit") or info.get("gran") != gran:
-                    return  # only first visits at their own candle size count as exams
+                if not hasattr(self, "roam_log"):
+                    self.load_roam_state()
+                rng = _r.Random()
+                shown = self.roam_now
+                got = None
+                for _try in range(2):  # a fresh stretch (a reused one was already studied: not unseen any more)
+                    closes, extra, info = self._roam_fetch(rng, 400, prefer=gran)
+                    if roam and self.cfg.get("roam_on"):
+                        self.roam_now = shown  # (fetching shows its own status: put Free roam's back)
+                    if info.get("gran") == gran:
+                        got = (closes, extra, info)
+                        break
+                if got is None:
+                    self._exam_note("no stretch of history at the farm's own candle size this round")
+                    return  # only stretches at their own candle size count as exams
+                closes, extra, info = got
+                try:  # Free roam may study it afterwards (it's only an exam: nothing learned from it yet)
+                    pool = self.__dict__.setdefault("_roam_pool", E.StretchPool())
+                    info = pool.add(tuple(self.session_coins), max(1, int(self.settings.get("roam_reuse", 3) or 1)),
+                                    closes, extra, info)
+                except Exception:
+                    E.note_error("exam_pass pool")
                 out = [(v, self.cores.call(E.backtest_bot, v, closes, extra, cash, fee, pct, slip)) for v in picks]
 
                 def apply():
@@ -1209,20 +1244,31 @@ class App(FarmAppMixin, NavMixin):
                     for (v, r), nm in zip(out, names):
                         if v in t.vars:
                             E.add_exam(v, "self-test", r["edge"] * 100, r.get("closed", r["trades"]), info["start"], info["gran"])
-                            done.append(f"{nm} {r['edge'] * 100:+.1f}% vs holding")
+                            done.append(f"{nm} {r['edge'] * 100:+.1f}% vs holding"
+                                        + ("" if r.get("closed", r["trades"]) else " (no trades: doesn't count)"))
                     if done:
                         t._rate()
                         self.write("Exams on prices they never saw (" + self._when(info["start"], True) + "): "
                                    + ", ".join(done) + ".")
                 self.q.put(("call", apply))
-            except Exception:
-                pass  # offline, no stretch with history, or the farm changed: try again next round
+            except E.NoHistory as e:
+                self._exam_note(str(e))
+            except Exception as e:
+                E.note_error("exam_pass")
+                self._exam_note(f"{type(e).__name__}: {e}")
             finally:
                 self._exam_thread = None
                 self._exam_busy = False
                 if not self.cfg.get("roam_on"):
                     self.roam_now = None
         threading.Thread(target=work, daemon=True, name="exam pass").start()
+
+    def _exam_note(self, why):
+        """An exam round that couldn't run says why in the log (at most once an hour), instead of failing silently."""
+        if time.time() - getattr(self, "_exam_noted", 0) < 3600:
+            return
+        self._exam_noted = time.time()
+        self.q.put(("log", (f"Exams: this round couldn't run ({why}). It tries again in 10-20 minutes.", "info")))
 
     def hourly(self):
         """Light housekeeping once an hour: the weekly backup, the daily recap, and (in the background) the update check."""
@@ -4391,6 +4437,8 @@ class App(FarmAppMixin, NavMixin):
                             v = E.latest_volume(c, gran, self.quote)
                             if v is not None:
                                 vols[c] = v * (bar_min if bar_min < 1 else 1)
+                        except (OSError, ValueError):
+                            break  # Coinbase slow or unreachable (a timeout): keep the last volumes, try next round
                         except Exception:
                             E.note_error("worker")
                     if vols:
